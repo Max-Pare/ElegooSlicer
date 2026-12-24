@@ -1736,6 +1736,9 @@ void PreferencesDialog::create_items()
     auto item_thumb_wheel_pan = create_item_checkbox(_L("Enable thumb wheel pan"), _L("If enabled, the horizontal (thumb) mouse wheel pans the view sideways instead of zooming."), "thumb_wheel_pan");
     g_sizer->Add(item_thumb_wheel_pan);
 
+    auto item_skip_3dmouse = create_item_checkbox(_L("Do not look for 3D mice"), _L("If enabled, ElegooSlicer does not search for 3Dconnexion devices. The search asks all input devices, which interrupts the sound of some Bluetooth headsets.\nTakes effect after restarting ElegooSlicer."), "skip_3dmouse_detect");
+    g_sizer->Add(item_skip_3dmouse);
+
     //// CONTROL > Clear my choice on ...
     g_sizer->Add(create_item_title(_L("Clear my choice on...")), 1, wxEXPAND);
 

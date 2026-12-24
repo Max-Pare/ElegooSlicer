@@ -8392,6 +8392,16 @@ msgstr ""
 msgid "Enable thumb wheel pan"
 msgstr ""
 
+msgid "Do not look for 3D mice"
+msgstr ""
+
+msgid ""
+"If enabled, ElegooSlicer does not search for 3Dconnexion devices. The search "
+"asks all input devices, which interrupts the sound of some Bluetooth "
+"headsets.\n"
+"Takes effect after restarting ElegooSlicer."
+msgstr ""
+
 msgid ""
 "If enabled, the horizontal (thumb) mouse wheel pans the view sideways "
 "instead of zooming."
