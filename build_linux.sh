@@ -8,7 +8,7 @@ SCRIPT_PATH=$(dirname "$(readlink -f "${0}")")
 pushd "${SCRIPT_PATH}" > /dev/null
 
 function usage() {
-    echo "Usage: ./${SCRIPT_NAME} [-1][-b][-c][-C][-D][-E][-e][-F][-g][-h][-i][-j N][-l][-L][-p][-r][-s][-S][-t][-u][-w]"
+    echo "Usage: ./${SCRIPT_NAME} [-1][-b][-c][-C][-D][-E][-e][-F][-g][-h][-i][-I][-j N][-l][-L][-p][-r][-s][-S][-t][-u][-w]"
     echo "   -1: limit builds to one core (where possible)"
     echo "   -j N: limit builds to N cores (where possible)"
     echo "   -b: build in Debug mode"
@@ -22,6 +22,7 @@ function usage() {
     echo "   -g: run the requested build steps inside a Docker/Podman Ubuntu 24.04 container similar to the GitHub Actions Linux runner"
     echo "   -h: prints this help text"
     echo "   -i: build the Elegoo Slicer AppImage (optional)"
+    echo "   -I: install the built Elegoo Slicer system-wide (asks for sudo password); without build options, installs the existing build"
     echo "   -l: use Clang instead of GCC (default: GCC)"
     echo "   -L: use ld.lld as linker (if available)"
     echo "   -p: boost ccache hit rate by disabling precompiled headers (default: ON)"
@@ -33,6 +34,8 @@ function usage() {
     echo "   -w: force web dependency download; otherwise download if missing (slicer builds)"
     echo "For a first use, you want to './${SCRIPT_NAME} -u'"
     echo "   and then './${SCRIPT_NAME} -dsi'"
+    echo "To build and install system-wide, use './${SCRIPT_NAME} -sI'; to install an existing build, use './${SCRIPT_NAME} -I'"
+    echo "Set DESTDIR to stage the installation below another root directory (without sudo)."
     echo "For a GitHub Actions-like Linux build locally, use './${SCRIPT_NAME} -g -istrL'"
     echo "Use './${SCRIPT_NAME} -gF -istrL' to rebuild the cached runner image first."
     echo "Set ORCA_CONTAINER_CLI, ORCA_DOCKER_IMAGE, ORCA_DOCKER_BASE_IMAGE, or ORCA_DOCKER_CMAKE_VERSION to override the container runtime, cached image tag, base image, or CMake version."
@@ -50,7 +53,7 @@ unset name
 BUILD_DIR=build
 BUILD_CONFIG=Release
 FORWARDED_ARGS=()
-while getopts ":1j:bcCdDeEFghiprsStulLw" opt ; do
+while getopts ":1j:bcCdDeEFghiIprsStulLw" opt ; do
   case ${opt} in
     1 )
         export CMAKE_BUILD_PARALLEL_LEVEL=1
@@ -102,6 +105,10 @@ while getopts ":1j:bcCdDeEFghiprsStulLw" opt ; do
     i )
         BUILD_IMAGE="1"
         FORWARDED_ARGS+=("-i")
+        ;;
+    I )
+        # Not forwarded: with -g the installation happens on the host, not in the container.
+        INSTALL_SYSTEM="1"
         ;;
     p )
         SLIC3R_PRECOMPILED_HEADERS="OFF"
@@ -191,6 +198,54 @@ function print_and_run() {
     if [[ -z "${DRY_RUN}" ]] ; then
         "${cmd[@]}"
     fi
+}
+
+# Install the relocatable package directory below /usr/local, which is off limits to
+# distribution packages (elegoo-slicer-bin from the AUR owns /opt/elegoo-slicer).
+function install_system_wide() {
+    local package_dir="${SCRIPT_PATH}/${BUILD_DIR}/package"
+    local app_dir="/usr/local/lib/elegoo-slicer"
+    local dest_app_dir="${DESTDIR}${app_dir}"
+    local prefix="${DESTDIR}/usr/local"
+    local desktop_file="com.elegoo3d.elegoo-slicer.desktop"
+    local size
+    local -a as_root=()
+
+    if [[ -z "${DRY_RUN}" ]] && [[ ! -x "${package_dir}/elegoo-slicer" || ! -x "${package_dir}/bin/elegoo-slicer" ]] ; then
+        echo "Error: no built package found in ${package_dir}. Build it first, e.g. with './${SCRIPT_NAME} -sI'."
+        exit 1
+    fi
+
+    # Never replace a directory that does not look like a previous installation.
+    if [[ -e "${dest_app_dir}" ]] && [[ ! -e "${dest_app_dir}/libexec/elegoo-slicer-env" ]] ; then
+        echo "Error: ${dest_app_dir} exists but is not an ElegooSlicer installation, refusing to replace it."
+        exit 1
+    fi
+
+    if [[ -z "${DESTDIR}" ]] && [[ ${EUID} -ne 0 ]] ; then
+        as_root=(sudo)
+    fi
+
+    echo "Installing ElegooSlicer to ${dest_app_dir} ..."
+    # Copy next to the old installation first, so a failed copy leaves it intact.
+    print_and_run "${as_root[@]}" rm -rf "${dest_app_dir}.new"
+    print_and_run "${as_root[@]}" mkdir -p "${dest_app_dir}.new" "${prefix}/bin"
+    print_and_run "${as_root[@]}" cp -r "${package_dir}/." "${dest_app_dir}.new/"
+    # The launcher is built without execute permission for other users.
+    print_and_run "${as_root[@]}" chmod -R u=rwX,go=rX "${dest_app_dir}.new"
+    print_and_run "${as_root[@]}" rm -rf "${dest_app_dir}"
+    print_and_run "${as_root[@]}" mv "${dest_app_dir}.new" "${dest_app_dir}"
+
+    print_and_run "${as_root[@]}" ln -sfn "${app_dir}/elegoo-slicer" "${prefix}/bin/elegoo-slicer"
+    print_and_run "${as_root[@]}" install -D -m 644 "${SCRIPT_PATH}/src/dev-utils/platform/unix/${desktop_file}" "${prefix}/share/applications/${desktop_file}"
+    for size in 32 128 192 ; do
+        print_and_run "${as_root[@]}" install -D -m 644 "${SCRIPT_PATH}/resources/images/ElegooSlicer_${size}px.png" "${prefix}/share/icons/hicolor/${size}x${size}/apps/ElegooSlicer.png"
+    done
+
+    if [[ -z "${DESTDIR}" ]] && command -v update-desktop-database >/dev/null 2>&1 ; then
+        print_and_run "${as_root[@]}" update-desktop-database "${prefix}/share/applications" || true
+    fi
+    echo "done"
 }
 
 function resolve_container_cli() {
@@ -456,8 +511,18 @@ sudo -H -u "${HOST_USER}" env \
 EOF
 }
 
+# -I without any build step: install the existing build and skip the build setup.
+if [[ -n "${INSTALL_SYSTEM}" ]] && [[ -z "${BUILD_DEPS}${BUILD_ELEGOO}${BUILD_IMAGE}${BUILD_TESTS}${UPDATE_LIB}${DOWNLOAD_WEB}${CLEAN_BUILD}" ]] ; then
+    install_system_wide
+    popd > /dev/null # ${SCRIPT_PATH}
+    exit 0
+fi
+
 if [[ -n "${USE_DOCKER}" ]] ; then
     run_in_docker
+    if [[ -n "${INSTALL_SYSTEM}" ]] ; then
+        install_system_wide
+    fi
     popd > /dev/null # ${SCRIPT_PATH}
     exit 0
 fi
@@ -678,6 +743,10 @@ if [[ -n "${BUILD_IMAGE}" || -n "${BUILD_ELEGOO}" ]] ; then
         echo "done"
     fi
     popd > /dev/null # build
+fi
+
+if [[ -n "${INSTALL_SYSTEM}" ]] ; then
+    install_system_wide
 fi
 
 function upload_pdb() {
