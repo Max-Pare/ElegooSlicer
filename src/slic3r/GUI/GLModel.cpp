@@ -642,7 +642,8 @@ void GLModel::render(const std::pair<size_t, size_t>& range, GLShaderProgram* sh
 
     // sends data to gpu if not done yet
     if (m_render_data.vbo_id == 0 || m_render_data.ibo_id == 0) {
-        if (m_render_data.geometry.vertices_count() > 0 && m_render_data.geometry.indices_count() > 0 && !send_to_gpu())
+        // Never draw without an index buffer: glDrawElements() would read the indices from a null pointer.
+        if (m_render_data.geometry.vertices_count() == 0 || m_render_data.geometry.indices_count() == 0 || !send_to_gpu())
             return;
     }
 
@@ -817,17 +818,42 @@ bool GLModel::send_to_gpu()
         return false;
     }
 
+    // Get all the ids first. They stay 0 if there is no usable OpenGL context, which may happen for a moment while the
+    // window system switches the canvas. Keep the geometry in that case, so that it can be sent the next time.
+    bool uses_vao = true;
 #if !SLIC3R_OPENGL_ES
-    if (OpenGLManager::get_gl_info().is_core_profile()) {
+    uses_vao = OpenGLManager::get_gl_info().is_core_profile();
 #endif // !SLIC3R_OPENGL_ES
+    if (uses_vao)
         glsafe(::glGenVertexArrays(1, &m_render_data.vao_id));
-        glsafe(::glBindVertexArray(m_render_data.vao_id));
-#if !SLIC3R_OPENGL_ES
+    glsafe(::glGenBuffers(1, &m_render_data.vbo_id));
+    glsafe(::glGenBuffers(1, &m_render_data.ibo_id));
+    if ((uses_vao && m_render_data.vao_id == 0) || m_render_data.vbo_id == 0 || m_render_data.ibo_id == 0) {
+        static bool logged = false;
+        if (!logged) {
+            // This runs for each frame.
+            logged = true;
+            BOOST_LOG_TRIVIAL(error) << "GLModel: cannot create OpenGL buffers, the model is not drawn";
+        }
+        if (m_render_data.ibo_id > 0) {
+            glsafe(::glDeleteBuffers(1, &m_render_data.ibo_id));
+            m_render_data.ibo_id = 0;
+        }
+        if (m_render_data.vbo_id > 0) {
+            glsafe(::glDeleteBuffers(1, &m_render_data.vbo_id));
+            m_render_data.vbo_id = 0;
+        }
+        if (m_render_data.vao_id > 0) {
+            glsafe(::glDeleteVertexArrays(1, &m_render_data.vao_id));
+            m_render_data.vao_id = 0;
+        }
+        return false;
     }
-#endif // !SLIC3R_OPENGL_ES
+
+    if (uses_vao)
+        glsafe(::glBindVertexArray(m_render_data.vao_id));
 
     // vertices
-    glsafe(::glGenBuffers(1, &m_render_data.vbo_id));
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_render_data.vbo_id));
     glsafe(::glBufferData(GL_ARRAY_BUFFER, data.vertices_size_bytes(), data.vertices.data(), GL_STATIC_DRAW));
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
@@ -835,7 +861,6 @@ bool GLModel::send_to_gpu()
     data.vertices = std::vector<float>();
 
     // indices
-    glsafe(::glGenBuffers(1, &m_render_data.ibo_id));
     glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_render_data.ibo_id));
     const size_t indices_count = data.indices.size();
     if (m_render_data.vertices_count <= 256) {
