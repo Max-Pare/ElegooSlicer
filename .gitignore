@@ -73,3 +73,4 @@ __pycache__/
 AGENTS.md
 /.github/copilot-instructions.md
 resources/web_bundles/
+.claude/
