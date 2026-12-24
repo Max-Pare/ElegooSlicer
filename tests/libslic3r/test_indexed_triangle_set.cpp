@@ -4,6 +4,7 @@
 #include <catch2/catch_all.hpp>
 
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
 
 using namespace Slic3r;
 
@@ -309,4 +310,37 @@ TEST_CASE("Simplified cube should not be empty.", "[its]")
     uint32_t wanted_count = 0;
     its_quadric_edge_collapse(its, wanted_count, &max_error);
     CHECK(!its.indices.empty());
+}
+
+TEST_CASE("Slicing keeps an outline that has a tangle of tiny segments", "[its][slicing]")
+{
+    // A triangle with one corner made of segments a few nanometers long, which cross each other.
+    // It is what remains of a layer that was missing in a print. The coordinates are scaled.
+    const Points outline {
+        {-8196625, -2218101}, {-8132225, -2441110}, {-6250647, -2623823}, {-6250650, -2623818}, {-6250654, -2623826},
+        {-6250645, -2623817}, {-6250647, -2623822}, {-6250649, -2623826}, {-6250644, -2623825}, {-6250650, -2623816},
+        {-6250648, -2623820}, {-6250636, -2623824}, {-6250641, -2623816} };
+
+    // Walls standing on the outline.
+    indexed_triangle_set walls;
+    for (float z : { 0.f, 1000.f })
+        for (const Point &pt : outline)
+            walls.vertices.emplace_back(float(pt.x()), float(pt.y()), z);
+    const int num_points = int(outline.size());
+    for (int i = 0; i < num_points; ++ i) {
+        const int j = (i + 1) % num_points;
+        walls.indices.emplace_back(i, j, j + num_points);
+        walls.indices.emplace_back(i, j + num_points, i + num_points);
+    }
+
+    // Slice close to the bottom, where the diagonals of the walls do not add points to the outline.
+    const std::vector<float> zs { 0.00001f };
+    MeshSlicingParamsEx      params;
+    params.trafo = Transform3d(Eigen::Scaling(SCALING_FACTOR, SCALING_FACTOR, 1.));
+    for (float closing_radius : { 0.f, 0.049f }) {
+        params.closing_radius = closing_radius;
+        const std::vector<ExPolygons> layers = slice_mesh_ex(walls, zs, params);
+        REQUIRE(layers.size() == 1);
+        CHECK_THAT(area(layers.front()), Catch::Matchers::WithinRel(Polygon(outline).area(), 0.001));
+    }
 }

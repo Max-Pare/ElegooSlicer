@@ -1735,6 +1735,24 @@ static ExPolygons make_expolygons_simple(std::vector<IntersectionLine> &lines)
     return slices;
 }
 
+// Unite the loops of one slice and sort them into contours with their holes.
+static ExPolygons union_loops(const Polygons &loops, ClipperLib::PolyFillType fill_type)
+{
+    // Area of a loop that is too small to matter, in scaled units.
+    const double speck_area = SCALED_EPSILON * SCALED_EPSILON;
+
+    ExPolygons out = union_ex(loops, fill_type);
+    // If a mesh has many tiny self intersections, Clipper may take the outline of an object for a hole of a speck next to it.
+    // The offsets that follow would then remove the speck and the whole object with it. Such an area is easy to recognize:
+    // the hole is larger than its contour. Do it again without the specks.
+    if (std::any_of(out.begin(), out.end(), [speck_area](const ExPolygon &expoly) { return expoly.area() < - speck_area; })) {
+        Polygons united = union_(loops, fill_type);
+        united.erase(std::remove_if(united.begin(), united.end(), [speck_area](const Polygon &loop) { return std::abs(loop.area()) < speck_area; }), united.end());
+        out = union_ex(united);
+    }
+    return out;
+}
+
 static void make_expolygons(const Polygons &loops, const float closing_radius, const float extra_offset, ClipperLib::PolyFillType fill_type, ExPolygons* slices)
 {
     /*
@@ -1816,11 +1834,12 @@ static void make_expolygons(const Polygons &loops, const float closing_radius, c
     #endif
     
     // append to the supplied collection
+    ExPolygons united = union_loops(loops, fill_type);
     expolygons_append(*slices,
-        offset_out > 0 && offset_in < 0 ? offset2_ex(union_ex(loops, fill_type), offset_out, offset_in) :
-        offset_out > 0 ? offset_ex(union_ex(loops, fill_type), offset_out) :
-        offset_in  < 0 ? offset_ex(union_ex(loops, fill_type), offset_in) :
-        union_ex(loops, fill_type));
+        offset_out > 0 && offset_in < 0 ? offset2_ex(united, offset_out, offset_in) :
+        offset_out > 0 ? offset_ex(united, offset_out) :
+        offset_in  < 0 ? offset_ex(united, offset_in) :
+        std::move(united));
 }
 
 // Make a trafo for transforming the vertices. Scale up in XY, not in Z.
