@@ -563,3 +563,96 @@ TEST_CASE("Installing a vendor bundle replaces all of its files or none", "[Pres
         REQUIRE(count_entries() == 2);
     }
 }
+
+TEST_CASE("Preset files are loaded together with their parents", "[Preset][Inherits]")
+{
+    TempPresetDir dir;
+    const fs::path profiles = dir.path / PRESET_PROFILES_DIR;
+
+    write_text(profiles / "Vendor.json", R"({
+        "name": "Vendor", "version": "1.0.0.0",
+        "process_list": [
+            { "name": "common", "sub_path": "process/common.json" },
+            { "name": "0.20mm", "sub_path": "process/0.20mm.json" },
+            { "name": "loop", "sub_path": "process/loop.json" } ],
+        "filament_list": [
+            { "name": "filament_common", "sub_path": "filament/filament_common.json" },
+            { "name": "PETG @base", "sub_path": "filament/PETG @base.json" },
+            { "name": "PETG-CF", "sub_path": "filament/PETG-CF.json" } ] })");
+    write_text(profiles / "Vendor" / "process" / "common.json", R"({ "type": "process", "name": "common", "from": "system",
+        "instantiation": "false", "layer_height": "0.3", "wall_loops": "4" })");
+    write_text(profiles / "Vendor" / "process" / "0.20mm.json", R"({ "type": "process", "name": "0.20mm", "from": "system",
+        "instantiation": "true", "inherits": "common", "layer_height": "0.2" })");
+    write_text(profiles / "Vendor" / "process" / "loop.json", R"({ "type": "process", "name": "loop", "from": "system",
+        "instantiation": "true", "inherits": "loop", "layer_height": "0.1" })");
+    write_text(profiles / "Vendor" / "filament" / "filament_common.json", R"({ "type": "filament", "name": "filament_common",
+        "from": "system", "instantiation": "false", "filament_diameter": ["9.99"] })");
+    write_text(profiles / "Vendor" / "filament" / "PETG @base.json", R"({ "type": "filament", "name": "PETG @base", "from": "system",
+        "instantiation": "false", "inherits": "library_pet", "filament_id": "ID1", "filament_density": ["1.26"] })");
+    write_text(profiles / "Vendor" / "filament" / "PETG-CF.json", R"({ "type": "filament", "name": "PETG-CF", "from": "system",
+        "instantiation": "true", "inherits": "PETG @base", "filament_flow_ratio": ["0.95"] })");
+    // The library uses the same name for one of its presets as the vendor.
+    write_text(profiles / "OrcaFilamentLibrary.json", R"({ "name": "OrcaFilamentLibrary", "version": "1.0.0.0", "filament_list": [
+            { "name": "filament_common", "sub_path": "filament/filament_common.json" },
+            { "name": "library_pet", "sub_path": "filament/library_pet.json" } ] })");
+    write_text(profiles / "OrcaFilamentLibrary" / "filament" / "filament_common.json", R"({ "type": "filament",
+        "name": "filament_common", "from": "system", "instantiation": "false", "filament_diameter": ["1.75"] })");
+    write_text(profiles / "OrcaFilamentLibrary" / "filament" / "library_pet.json", R"({ "type": "filament", "name": "library_pet",
+        "from": "system", "instantiation": "false", "inherits": "filament_common", "filament_type": ["PETG"], "filament_density": ["1.27"] })");
+
+    DynamicPrintConfig                 config;
+    std::map<std::string, std::string> key_values;
+    std::string                        reason, missing_parent;
+    const auto load = [&](const fs::path &file) {
+        PresetBundle::load_config_with_parents(file.string(), ForwardCompatibilitySubstitutionRule::Enable, config, key_values, reason, missing_parent);
+        REQUIRE(reason.empty());
+    };
+
+    SECTION("a system preset takes what it does not set from its parent") {
+        load(profiles / "Vendor" / "process" / "0.20mm.json");
+        REQUIRE(missing_parent.empty());
+        REQUIRE(config.opt_float("layer_height") == Catch::Approx(0.2));
+        REQUIRE(config.opt_int("wall_loops") == 4);
+        REQUIRE(config.opt_string("inherits") == "common");
+        REQUIRE(key_values["name"] == "0.20mm");
+    }
+
+    SECTION("parents may be in the filament library, where names refer to its own presets") {
+        load(profiles / "Vendor" / "filament" / "PETG-CF.json");
+        REQUIRE(missing_parent.empty());
+        REQUIRE(config.option<ConfigOptionStrings>("filament_type")->values == std::vector<std::string>{ "PETG" });
+        REQUIRE(config.option<ConfigOptionFloats>("filament_diameter")->values == std::vector<double>{ 1.75 });
+        REQUIRE(config.option<ConfigOptionFloats>("filament_density")->values == std::vector<double>{ 1.26 });
+        REQUIRE(config.option<ConfigOptionFloats>("filament_flow_ratio")->get_at(0) == Catch::Approx(0.95));
+        REQUIRE(key_values["filament_id"] == "ID1");
+        REQUIRE(key_values["name"] == "PETG-CF");
+    }
+
+    SECTION("a user preset outside of the vendor folders finds its parent in the bundled profiles") {
+        const std::string old_resources_dir = resources_dir();
+        set_resources_dir(dir.path.string());
+        const fs::path user_file = dir.path / "elsewhere" / "mine.json";
+        write_text(user_file, R"({ "type": "process", "name": "mine", "from": "User", "inherits": "0.20mm", "wall_loops": "5" })");
+        load(user_file);
+        set_resources_dir(old_resources_dir);
+
+        REQUIRE(missing_parent.empty());
+        REQUIRE(config.opt_float("layer_height") == Catch::Approx(0.2));
+        REQUIRE(config.opt_int("wall_loops") == 5);
+        REQUIRE(config.opt_string("inherits") == "0.20mm");
+    }
+
+    SECTION("a missing parent is reported, and the values of the file are kept") {
+        write_text(profiles / "Vendor" / "process" / "orphan.json", R"({ "type": "process", "name": "orphan", "from": "system",
+            "instantiation": "true", "inherits": "does not exist", "layer_height": "0.12" })");
+        load(profiles / "Vendor" / "process" / "orphan.json");
+        REQUIRE(missing_parent == "does not exist");
+        REQUIRE(config.opt_float("layer_height") == Catch::Approx(0.12));
+    }
+
+    SECTION("presets that inherit from each other do not hang") {
+        load(profiles / "Vendor" / "process" / "loop.json");
+        REQUIRE(missing_parent == "loop");
+        REQUIRE(config.opt_float("layer_height") == Catch::Approx(0.1));
+    }
+}

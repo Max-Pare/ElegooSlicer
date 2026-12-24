@@ -788,11 +788,13 @@ std::vector<int> get_min_flush_volumes(const DynamicPrintConfig &full_config, si
     const ConfigOptionBools* long_retractions_when_cut_opt = full_config.option<ConfigOptionBools>("long_retractions_when_cut");
     bool machine_activated = false;
     if (long_retractions_when_cut_opt) {
-        machine_activated = long_retractions_when_cut_opt->values[nozzle_id] == 1;
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": get long_retractions_when_cut from config, value=%1%, activated=%2%")%long_retractions_when_cut_opt->values[0] %machine_activated;
+        machine_activated = nozzle_id < long_retractions_when_cut_opt->values.size() && long_retractions_when_cut_opt->values[nozzle_id] == 1;
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": get long_retractions_when_cut from config, value=%1%, activated=%2%")%long_retractions_when_cut_opt->serialize() %machine_activated;
     }
 
-    size_t filament_size = full_config.option<ConfigOptionFloats>("filament_diameter")->values.size();
+    // Presets loaded from the command line may lack any of these options, or have fewer values than there are filaments.
+    const ConfigOptionFloats* filament_diameter_opt = full_config.option<ConfigOptionFloats>("filament_diameter");
+    const size_t filament_size = std::max<size_t>(1, filament_diameter_opt ? filament_diameter_opt->values.size() : 0);
     std::vector<double> filament_retraction_distance_when_cut(filament_size, 18.0f), printer_retraction_distance_when_cut(filament_size, 18.0f);
     std::vector<unsigned char> filament_long_retractions_when_cut(filament_size, 0);
     const ConfigOptionFloats* filament_retraction_distances_when_cut_opt = full_config.option<ConfigOptionFloats>("filament_retraction_distances_when_cut");
@@ -812,6 +814,10 @@ std::vector<int> get_min_flush_volumes(const DynamicPrintConfig &full_config, si
         filament_long_retractions_when_cut = filament_long_retractions_when_cut_opt->values;
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": get filament_long_retractions_when_cut from config, size=%1%, values=%2%")%filament_long_retractions_when_cut.size() %filament_long_retractions_when_cut_opt->serialize();
     }
+
+    filament_retraction_distance_when_cut.resize(std::max(filament_retraction_distance_when_cut.size(), filament_size), 18.0);
+    printer_retraction_distance_when_cut.resize(std::max(printer_retraction_distance_when_cut.size(), nozzle_id + 1), 18.0);
+    filament_long_retractions_when_cut.resize(std::max(filament_long_retractions_when_cut.size(), filament_size), 0);
 
     for (size_t idx = 0; idx < filament_size; ++idx) {
         int extra_flush_volume = nozzle_volume_val;

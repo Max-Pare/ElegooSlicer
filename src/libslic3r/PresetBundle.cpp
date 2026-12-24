@@ -325,6 +325,141 @@ std::string PresetBundle::find_preset_vendor(const std::string &preset_name, Pre
     return "";
 }
 
+namespace {
+
+// Where the presets of one type of one vendor are stored.
+struct VendorPresetFiles
+{
+    fs::path                           vendor_dir;
+    std::map<std::string, std::string> sub_paths; // by preset name
+
+    // Reads <vendor_dir>.json. Returns false if there is no such file, or if it is not a vendor index.
+    bool load(const fs::path& dir, const char* preset_list_key)
+    {
+        vendor_dir = dir;
+        sub_paths.clear();
+
+        const fs::path index_file = dir.parent_path() / (dir.filename().string() + ".json");
+        if (dir.filename().empty() || !fs::is_regular_file(index_file))
+            return false;
+        try {
+            boost::nowide::ifstream ifs(index_file.string());
+            const json              index = json::parse(ifs);
+            if (!index.is_object() || !index.contains(preset_list_key))
+                return false;
+            for (const json& entry : index.at(preset_list_key))
+                sub_paths.emplace(entry.at(BBL_JSON_KEY_NAME).get<std::string>(), entry.at(BBL_JSON_KEY_SUB_PATH).get<std::string>());
+        } catch (const std::exception& ex) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": cannot read vendor index " << index_file.string() << ": " << ex.what();
+            return false;
+        }
+        return true;
+    }
+
+    // Returns an empty path if the vendor has no such preset.
+    fs::path find(const std::string& preset_name) const
+    {
+        const auto it = sub_paths.find(preset_name);
+        return it == sub_paths.end() ? fs::path() : vendor_dir / it->second;
+    }
+};
+
+} // namespace
+
+ConfigSubstitutions PresetBundle::load_config_with_parents(const std::string&                    file,
+                                                           ForwardCompatibilitySubstitutionRule  compatibility_rule,
+                                                           DynamicPrintConfig&                   config,
+                                                           std::map<std::string, std::string>&   key_values,
+                                                           std::string&                          reason,
+                                                           std::string&                          missing_parent)
+{
+    missing_parent.clear();
+
+    DynamicPrintConfig  own_config;
+    ConfigSubstitutions substitutions = own_config.load_from_json(file, compatibility_rule, key_values, reason);
+    if (!reason.empty())
+        return substitutions;
+
+    const std::string type            = key_values[BBL_JSON_KEY_TYPE];
+    Preset::Type      preset_type     = Preset::TYPE_INVALID;
+    const char*       preset_list_key = nullptr;
+    if (type == "machine") {
+        preset_type     = Preset::TYPE_PRINTER;
+        preset_list_key = BBL_JSON_KEY_MACHINE_LIST;
+    } else if (type == "process") {
+        preset_type     = Preset::TYPE_PRINT;
+        preset_list_key = BBL_JSON_KEY_PROCESS_LIST;
+    } else if (type == "filament") {
+        preset_type     = Preset::TYPE_FILAMENT;
+        preset_list_key = BBL_JSON_KEY_FILAMENT_LIST;
+    }
+
+    const auto* inherits_opt = own_config.option<ConfigOptionString>(BBL_JSON_KEY_INHERITS);
+    std::string parent       = inherits_opt ? inherits_opt->value : std::string();
+    if (preset_list_key == nullptr || parent.empty()) {
+        config = std::move(own_config);
+        return substitutions;
+    }
+
+    // Is the file inside of a vendor folder?
+    VendorPresetFiles vendor;
+    bool              has_vendor = false;
+    for (fs::path dir = fs::absolute(file).lexically_normal().parent_path(); !has_vendor && dir.has_relative_path(); dir = dir.parent_path())
+        has_vendor = vendor.load(dir, preset_list_key);
+    if (!has_vendor) {
+        const std::string vendor_name = find_preset_vendor(parent, preset_type);
+        if (!vendor_name.empty())
+            vendor.load(fs::path(resources_dir()) / PRESET_PROFILES_DIR / vendor_name, preset_list_key);
+    }
+
+    // From the closest parent to the root.
+    std::vector<DynamicPrintConfig> parents;
+    std::set<std::string>           visited;
+    while (!parent.empty()) {
+        fs::path parent_file = vendor.find(parent);
+        if (parent_file.empty() && preset_type == Preset::TYPE_FILAMENT && vendor.vendor_dir.filename() != ORCA_FILAMENT_LIBRARY) {
+            // From here on, the names refer to the presets of the library.
+            VendorPresetFiles library;
+            if (library.load(vendor.vendor_dir.parent_path() / ORCA_FILAMENT_LIBRARY, preset_list_key) ||
+                library.load(fs::path(resources_dir()) / PRESET_PROFILES_DIR / ORCA_FILAMENT_LIBRARY, preset_list_key))
+                vendor = std::move(library);
+            parent_file = vendor.find(parent);
+        }
+        if (parent_file.empty() || !fs::exists(parent_file) || !visited.insert(parent).second) {
+            missing_parent = parent;
+            break;
+        }
+
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": " << file << " inherits " << parent << " from " << parent_file.string();
+        DynamicPrintConfig                 parent_config;
+        std::map<std::string, std::string> parent_key_values;
+        ConfigSubstitutionContext          context(compatibility_rule);
+        parent_config.load_from_json(parent_file.string(), context, false, parent_key_values, reason);
+        if (!reason.empty()) {
+            reason = parent_file.string() + ": " + reason;
+            return substitutions;
+        }
+        std::move(context.substitutions.begin(), context.substitutions.end(), std::back_inserter(substitutions));
+
+        if (preset_type == Preset::TYPE_FILAMENT && key_values[BBL_JSON_KEY_FILAMENT_ID].empty())
+            key_values[BBL_JSON_KEY_FILAMENT_ID] = parent_key_values[BBL_JSON_KEY_FILAMENT_ID];
+        parent = parent_key_values[BBL_JSON_KEY_INHERITS];
+        parents.emplace_back(std::move(parent_config));
+    }
+
+    // Same order as in load_vendor_configs_from_json(): the parents first, then what the preset changes.
+    config.clear();
+    const auto apply = [&config](const DynamicPrintConfig& child) {
+        const DynamicPrintConfig inherited = config;
+        config.apply(child);
+        extend_default_config_length(config, true, inherited);
+    };
+    for (auto it = parents.rbegin(); it != parents.rend(); ++it)
+        apply(*it);
+    apply(own_config);
+    return substitutions;
+}
+
 PresetBundle::PresetBundle()
     : prints(Preset::TYPE_PRINT, Preset::print_options(), static_cast<const PrintRegionConfig &>(FullPrintConfig::defaults()))
     , filaments(Preset::TYPE_FILAMENT, Preset::filament_options(), static_cast<const PrintRegionConfig &>(FullPrintConfig::defaults()), ORCA_DEFAULT_FILAMENT_PLACEHOLDER)
