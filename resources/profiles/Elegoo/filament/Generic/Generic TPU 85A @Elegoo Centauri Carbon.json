@@ -4,7 +4,7 @@
 	"inherits": "fdm_filament_tpu",
 	"from": "system",
 	"setting_id": "GTPU85A00",
-	"filament_id": "GTPUB00",
+	"filament_id": "GTPUB01",
 	"instantiation": "true",
 	"pressure_advance": [
 		"0.024"

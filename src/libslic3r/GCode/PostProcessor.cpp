@@ -147,12 +147,21 @@ static int run_script(const std::string &script, const std::string &gcode, std::
 #else
     // POSIX
 
+#include <cerrno>
 #include <cstdlib>   // getenv()
-#include <sstream>
-#include <boost/process.hpp>
+#include <cstring>   // strerror()
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern char **environ;
+#endif
 
-namespace process = boost::process;
-
+// Uses posix_spawn(), because macOS aborts a process that calls fork() while it uses certain system frameworks.
 static int run_script(const std::string &script, const std::string &gcode, std::string &std_err)
 {
     // Try to obtain user's default shell
@@ -170,19 +179,61 @@ static int run_script(const std::string &script, const std::string &gcode, std::
 
     BOOST_LOG_TRIVIAL(debug) << boost::format("Executing script, shell: %1%, command: %2%") % shell % command;
 
-    process::ipstream istd_err;
-    process::child child(shell, "-c", command, process::std_err > istd_err);
-
     std_err.clear();
-    std::string line;
 
-    while (child.running() && std::getline(istd_err, line)) {
-        std_err.append(line);
-        std_err.push_back('\n');
+    int fds[2];
+    if (::pipe(fds) != 0)
+        throw Slic3r::RuntimeError(std::string("Cannot run a post-processing script: ") + ::strerror(errno));
+    // Do not leak the pipe into the script, other than as its standard error output.
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    ::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+
+    posix_spawn_file_actions_t actions;
+    ::posix_spawn_file_actions_init(&actions);
+    ::posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+
+#ifdef __APPLE__
+    char **environment = *::_NSGetEnviron();
+#else
+    char **environment = ::environ;
+#endif
+    char *const argv[] = { const_cast<char*>(shell), const_cast<char*>("-c"), const_cast<char*>(command.c_str()), nullptr };
+    pid_t       pid    = 0;
+    const int   error  = ::posix_spawnp(&pid, shell, &actions, nullptr, argv, environment);
+    ::posix_spawn_file_actions_destroy(&actions);
+    ::close(fds[1]);
+    if (error != 0) {
+        ::close(fds[0]);
+        throw Slic3r::RuntimeError(std::string("Cannot run ") + shell + " to execute a post-processing script: " + ::strerror(error));
     }
 
-    child.wait();
-    return child.exit_code();
+    int  status = 0;
+    bool exited = false;
+    for (;;) {
+        char          buffer[4096];
+        const ssize_t count = ::read(fds[0], buffer, sizeof(buffer));
+        if (count > 0) {
+            std_err.append(buffer, count);
+            continue;
+        }
+        if (count < 0 && errno == EINTR)
+            continue;
+        // Stop at the end of the output. Once the script has ended, do not wait for more either:
+        // a process that it left running in the background may keep the pipe open.
+        if (count == 0 || errno != EAGAIN || exited)
+            break;
+        pollfd poll_fd { fds[0], POLLIN, 0 };
+        ::poll(&poll_fd, 1, 100);
+        exited = ::waitpid(pid, &status, WNOHANG) == pid;
+    }
+    ::close(fds[0]);
+
+    if (!exited)
+        while (::waitpid(pid, &status, 0) < 0)
+            if (errno != EINTR)
+                throw Slic3r::RuntimeError(std::string("Cannot get the result of a post-processing script: ") + ::strerror(errno));
+    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? WTERMSIG(status) : status;
 }
 
 #endif

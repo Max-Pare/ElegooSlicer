@@ -1957,13 +1957,16 @@ int CLI::run(int argc, char **argv)
         try {
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< ":load setting file "<< file << ", with rule "<< config_substitution_rule << std::endl;
             std::map<std::string, std::string> key_values;
-            std::string reason;
+            std::string reason, missing_parent;
 
-            config_substitutions = config.load_from_json(file, config_substitution_rule, key_values, reason);
+            config_substitutions = PresetBundle::load_config_with_parents(file, config_substitution_rule, config, key_values, reason, missing_parent);
             if (!reason.empty()) {
-                BOOST_LOG_TRIVIAL(error) <<__FUNCTION__<<  ":Can not load config from file "<<file<<"\n";
+                BOOST_LOG_TRIVIAL(error) <<__FUNCTION__<<  ":Can not load config from file "<<file<<": "<<reason<<"\n";
                 return CLI_CONFIG_FILE_ERROR;
             }
+            if (!missing_parent.empty())
+                boost::nowide::cerr << "Warning: the preset \"" << missing_parent << "\", which " << file << " inherits from, was not found. "
+                                    << "Default values are used for all settings that the file does not contain itself." << std::endl;
 
             config_name = key_values[BBL_JSON_KEY_NAME];
             auto from_iter = key_values.find(BBL_JSON_KEY_FROM);
@@ -3406,7 +3409,10 @@ int CLI::run(int argc, char **argv)
             //computing
             ConfigOptionBools* filament_is_support = m_print_config.option<ConfigOptionBools>("filament_is_support", true);
 
-            const std::vector<int> &min_flush_volumes = Slic3r::GUI::get_min_flush_volumes(m_print_config, 0);
+            std::vector<int> min_flush_volumes = Slic3r::GUI::get_min_flush_volumes(m_print_config, 0);
+            // There may be more filament colors than filaments with a diameter.
+            if (min_flush_volumes.size() < project_filament_count)
+                min_flush_volumes.resize(project_filament_count, min_flush_volumes.front());
 
             if (filament_is_support->size() != project_filament_count)
             {
@@ -3606,6 +3612,20 @@ int CLI::run(int argc, char **argv)
                     item_iter++;
             }
         }
+    }
+
+    // Neither the project nor the command line chose a plate: use the default plate of the printer, as the GUI does.
+    if (!m_extra_config.has("curr_bed_type") && !m_print_config.has("curr_bed_type") && m_print_config.has("default_bed_type")) {
+        // Either the number or the name of the plate.
+        const std::string              default_bed_type = m_print_config.opt_string("default_bed_type");
+        const int                      number           = atoi(default_bed_type.c_str());
+        ConfigOptionEnum<BedType>      bed_type(btDefault);
+        if (number > int(btDefault) && number < int(btCount))
+            bed_type.value = BedType(number);
+        else if (!default_bed_type.empty() && !bed_type.deserialize(default_bed_type))
+            BOOST_LOG_TRIVIAL(warning) << "Unknown default_bed_type: " << default_bed_type;
+        if (bed_type.value != btDefault)
+            m_print_config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(bed_type.value));
     }
 
     // Apply command line options to a more specific DynamicPrintConfig which provides normalize()

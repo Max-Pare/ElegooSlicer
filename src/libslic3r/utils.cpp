@@ -1,17 +1,21 @@
 #include "Utils.hpp"
 #include "I18N.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <locale>
 #include <ctime>
 #include <cstdarg>
 #include <stdio.h>
 #include <filesystem>
+#include <thread>
 
 #include "format.hpp"
 #include "Platform.hpp"
 #include "Time.hpp"
 #include "libslic3r.h"
+#include "nlohmann/json.hpp"
 
 #ifdef __APPLE__
 #include "MacUtils.hpp"
@@ -937,7 +941,7 @@ CopyFileResult copy_file(const std::string &from, const std::string &to, std::st
     BOOL result = CopyFileW(src_wstr, dst_wstr, FALSE);
     if (!result) {
         DWORD errCode = GetLastError();
-        error_message = "Error: " + errCode;
+        error_message = "Error: " + std::to_string(errCode);
         ret = FAIL_COPY_FILE;
         goto __finished;
     }
@@ -1681,6 +1685,144 @@ void copy_directory_recursively(const boost::filesystem::path& source,
     return;
 }
 
+static const std::string INSTALL_WORK_DIR_PREFIX = ".install-";
+
+// Renaming may fail for a moment on Windows while a virus scanner or an indexer holds a file open.
+static void rename_with_retry(const boost::filesystem::path& from, const boost::filesystem::path& to)
+{
+#ifdef _WIN32
+    constexpr int max_attempts = 10;
+#else
+    constexpr int max_attempts = 1;
+#endif
+    for (int attempt = 1;; ++attempt) {
+        boost::system::error_code ec;
+        boost::filesystem::rename(from, to, ec);
+        if (!ec)
+            return;
+        if (attempt >= max_attempts)
+            throw boost::filesystem::filesystem_error("Cannot rename", from, to, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+// Removes what an interrupted install left behind. Recent folders may belong to another running instance, and folders
+// that still hold a backup of the previous files are kept.
+static void remove_stale_install_dirs(const boost::filesystem::path& parent)
+{
+    namespace fs = boost::filesystem;
+    constexpr std::time_t one_day = 24 * 60 * 60;
+
+    boost::system::error_code ec;
+    std::vector<fs::path>     stale;
+    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& path = it->path();
+        if (!boost::starts_with(path.filename().string(), INSTALL_WORK_DIR_PREFIX))
+            continue;
+        boost::system::error_code time_ec;
+        if (fs::exists(path / "old", time_ec))
+            continue;
+        const std::time_t         modified = fs::last_write_time(path, time_ec);
+        if (!time_ec && std::time(nullptr) - modified > one_day)
+            stale.push_back(path);
+    }
+    for (const fs::path& path : stale)
+        fs::remove_all(path, ec);
+}
+
+bool install_all_or_nothing(const std::vector<InstallItem>& items, std::string& error_message)
+{
+    namespace fs = boost::filesystem;
+
+    struct Step
+    {
+        const InstallItem* item;
+        // Next to the target, so that renaming stays on one file system.
+        fs::path           work_dir;
+        bool               old_moved { false };
+        bool               new_moved { false };
+
+        fs::path staged() const { return work_dir / "new"; }
+        fs::path backup() const { return work_dir / "old"; }
+    };
+
+    std::vector<Step> steps;
+    steps.reserve(items.size());
+    error_message.clear();
+    bool success = false;
+
+    try {
+        // Copy everything while the installed files stay untouched.
+        for (const InstallItem& item : items) {
+            const fs::path parent = item.target.parent_path();
+            fs::create_directories(parent);
+            remove_stale_install_dirs(parent);
+
+            steps.push_back({ &item, parent / fs::unique_path(INSTALL_WORK_DIR_PREFIX + "%%%%-%%%%-%%%%") });
+            const Step& step = steps.back();
+            fs::create_directories(step.work_dir);
+
+            if (item.is_directory) {
+                copy_directory_recursively(item.source, step.staged(), item.skip_file);
+                continue;
+            }
+
+            std::string          copy_error;
+            const CopyFileResult result = copy_file(item.source.string(), step.staged().string(), copy_error, false);
+            if (result != CopyFileResult::SUCCESS)
+                throw Slic3r::RuntimeError(Slic3r::format("Copying of file %1% to %2% failed: %3%", item.source, item.target, copy_error));
+            // The permissions of the source are not known to be usable, set them to 644.
+            fs::permissions(step.staged(), fs::owner_read | fs::owner_write | fs::group_read | fs::others_read);
+
+            if (boost::iends_with(item.target.string(), ".json")) {
+                boost::nowide::ifstream ifs(step.staged().string());
+                if (!nlohmann::json::accept(ifs))
+                    throw Slic3r::RuntimeError(Slic3r::format("%1% is not a valid JSON file", item.source));
+            }
+        }
+
+        // A vendor's .json holds the version of its folder. Take it away first and put it back last, so that
+        // if the application gets killed in between, the vendor counts as not installed and is installed again.
+        std::stable_partition(steps.begin(), steps.end(), [](const Step& step) { return step.item->is_directory; });
+        for (auto step = steps.rbegin(); step != steps.rend(); ++step)
+            if (fs::exists(fs::symlink_status(step->item->target))) {
+                rename_with_retry(step->item->target, step->backup());
+                step->old_moved = true;
+            }
+        for (Step& step : steps) {
+            rename_with_retry(step.staged(), step.item->target);
+            step.new_moved = true;
+        }
+        success = true;
+    } catch (const std::exception& ex) {
+        error_message = ex.what();
+        BOOST_LOG_TRIVIAL(error) << "Installation failed, restoring the previous files: " << error_message;
+
+        for (Step& step : steps)
+            try {
+                if (step.new_moved)
+                    rename_with_retry(step.item->target, step.staged());
+                if (step.old_moved) {
+                    rename_with_retry(step.backup(), step.item->target);
+                    step.old_moved = false;
+                }
+            } catch (const std::exception& restore_ex) {
+                BOOST_LOG_TRIVIAL(error) << "Restoring " << step.item->target << " failed: " << restore_ex.what();
+                error_message += Slic3r::format("\nThe previous version of %1% was kept in %2%", step.item->target, step.backup());
+            }
+    }
+
+    for (const Step& step : steps)
+        // Never delete the only copy of the previous files.
+        if (success || !step.old_moved) {
+            boost::system::error_code ec;
+            fs::remove_all(step.work_dir, ec);
+            if (ec)
+                BOOST_LOG_TRIVIAL(warning) << "Cannot remove " << step.work_dir << ": " << ec.message();
+        }
+    return success;
+}
+
 bool install_vendor_bundles_from_resources(
     const std::vector<std::string>& bundle_names,
     const std::string& resource_subdir,
@@ -1704,28 +1846,14 @@ bool install_vendor_bundles_from_resources(
                 return false;
             }
 
-            // Create target directory if needed
-            if (!fs::exists(vendor_path))
-                fs::create_directories(vendor_path);
+            std::vector<InstallItem> items;
+            items.push_back({ path_in_rsrc, path_in_vendors });
 
-            // Copy JSON file
-            std::string error_message;
-            CopyFileResult cfr = copy_file(path_in_rsrc.string(), path_in_vendors.string(), error_message, false);
-            if (cfr != CopyFileResult::SUCCESS) {
-                BOOST_LOG_TRIVIAL(error) << "Failed to copy " << bundle << ".json: " << error_message;
-                return false;
-            }
-
-            // Copy the vendor directory (if it exists)
+            // Add the vendor directory (if it exists)
             auto dir_in_rsrc = rsrc_path / bundle;
             auto dir_in_vendors = vendor_path / bundle;
 
             if (fs::exists(dir_in_rsrc) && fs::is_directory(dir_in_rsrc)) {
-                // Remove existing directory
-                if (fs::exists(dir_in_vendors))
-                    fs::remove_all(dir_in_vendors);
-                fs::create_directories(dir_in_vendors);
-
                 // Copy with file filter (same as PresetUpdater::install_bundles_rsrc)
                 // Filter out certain file types: .stl, .png, .svg, .jpeg, .jpg, .3mf
                 auto file_filter = [](const std::string name) -> bool {
@@ -1737,7 +1865,13 @@ bool install_vendor_bundles_from_resources(
                            boost::iends_with(name, ".3mf");
                 };
 
-                copy_directory_recursively(dir_in_rsrc, dir_in_vendors, file_filter);
+                items.push_back({ dir_in_rsrc, dir_in_vendors, true, file_filter });
+            }
+
+            std::string error_message;
+            if (!install_all_or_nothing(items, error_message)) {
+                BOOST_LOG_TRIVIAL(error) << "Failed to install bundle " << bundle << ": " << error_message;
+                return false;
             }
 
             BOOST_LOG_TRIVIAL(info) << "Successfully installed bundle: " << bundle;

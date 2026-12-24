@@ -161,6 +161,19 @@ public:
     // ORCA: utility function to find the vendor for a given preset name
     static std::string find_preset_vendor(const std::string& preset_name, Preset::Type type);
 
+    // Loads a preset file together with the presets it inherits from, without loading any vendor bundle.
+    // System and user preset files hold only the values that differ from the preset named by their "inherits" key.
+    // The parents are looked up in the vendor index (<vendor>.json) next to the vendor folder the file is in, or in the one of
+    // the bundled vendor that has the parent if the file is elsewhere. Vendors may also inherit from the filament library.
+    // key_values describes the file itself, but for the filament_id, which is inherited.
+    // If a parent cannot be found, its name is returned in missing_parent, and config holds what was found up to there.
+    static ConfigSubstitutions load_config_with_parents(const std::string&                    file,
+                                                        ForwardCompatibilitySubstitutionRule  compatibility_rule,
+                                                        DynamicPrintConfig&                   config,
+                                                        std::map<std::string, std::string>&   key_values,
+                                                        std::string&                          reason,
+                                                        std::string&                          missing_parent);
+
     PresetBundle();
     PresetBundle(const PresetBundle &rhs);
     PresetBundle& operator=(const PresetBundle &rhs);

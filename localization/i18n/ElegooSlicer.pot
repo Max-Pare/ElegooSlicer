@@ -8392,6 +8392,16 @@ msgstr ""
 msgid "Enable thumb wheel pan"
 msgstr ""
 
+msgid "Do not look for 3D mice"
+msgstr ""
+
+msgid ""
+"If enabled, ElegooSlicer does not search for 3Dconnexion devices. The search "
+"asks all input devices, which interrupts the sound of some Bluetooth "
+"headsets.\n"
+"Takes effect after restarting ElegooSlicer."
+msgstr ""
+
 msgid ""
 "If enabled, the horizontal (thumb) mouse wheel pans the view sideways "
 "instead of zooming."
@@ -10350,6 +10360,13 @@ msgstr ""
 
 #, possible-c-format, possible-boost-format
 msgid "Exit %s"
+msgstr ""
+
+msgid ""
+"The configuration package could not be installed. The previous presets stay "
+"in use.\n"
+"\n"
+"%1%"
 msgstr ""
 
 msgid "Configuration updates"

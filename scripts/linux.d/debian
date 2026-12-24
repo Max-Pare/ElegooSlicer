@@ -22,6 +22,7 @@ REQUIRED_DEV_PACKAGES=(
     libssl-dev
     libtool
     libudev-dev
+    libunwind-dev
     clang
     lld
     ninja-build
