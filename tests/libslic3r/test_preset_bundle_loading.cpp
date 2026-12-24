@@ -1,9 +1,11 @@
 #include <catch2/catch_all.hpp>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem.hpp>
 
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/Utils.hpp"
 
 using namespace Slic3r;
 
@@ -464,3 +466,100 @@ TEST_CASE("Profile validator flags dangling and renamed preset references", "[Pr
     }
 }
 
+
+namespace {
+
+void write_text(const fs::path &file, const std::string &text)
+{
+    fs::create_directories(file.parent_path());
+    save_string_file(file, text);
+}
+
+std::string read_text(const fs::path &file)
+{
+    std::string text;
+    load_string_file(file, text);
+    return text;
+}
+
+} // namespace
+
+TEST_CASE("Installing a vendor bundle replaces all of its files or none", "[Preset][Install]")
+{
+    TempPresetDir dir;
+    const fs::path source = dir.path / "resources";
+    const fs::path target = dir.path / "system";
+
+    write_text(source / "Vendor.json", R"({"version": "2"})");
+    write_text(source / "Vendor" / "machine" / "a.json", "new a");
+    write_text(source / "Vendor" / "machine" / "cover.png", "image");
+    write_text(target / "Vendor.json", R"({"version": "1"})");
+    write_text(target / "Vendor" / "machine" / "a.json", "old a");
+    write_text(target / "Vendor" / "machine" / "b.json", "old b");
+
+    const auto skip_png = [](const std::string name) { return boost::iends_with(name, ".png"); };
+    std::vector<InstallItem> items { { source / "Vendor.json", target / "Vendor.json" },
+                                     { source / "Vendor", target / "Vendor", true, skip_png } };
+
+    const auto require_old_files = [&target]() {
+        REQUIRE(read_text(target / "Vendor.json") == R"({"version": "1"})");
+        REQUIRE(read_text(target / "Vendor" / "machine" / "a.json") == "old a");
+        REQUIRE(read_text(target / "Vendor" / "machine" / "b.json") == "old b");
+    };
+    // Nothing but the vendor's .json and folder may be left, that is no temporary folders.
+    const auto count_entries = [&target]() { return std::distance(fs::directory_iterator(target), fs::directory_iterator()); };
+
+    std::string error;
+
+    SECTION("all files are replaced") {
+        REQUIRE(install_all_or_nothing(items, error));
+        REQUIRE(error.empty());
+        REQUIRE(read_text(target / "Vendor.json") == R"({"version": "2"})");
+        REQUIRE(read_text(target / "Vendor" / "machine" / "a.json") == "new a");
+        REQUIRE_FALSE(fs::exists(target / "Vendor" / "machine" / "b.json"));
+        REQUIRE_FALSE(fs::exists(target / "Vendor" / "machine" / "cover.png"));
+        REQUIRE(count_entries() == 2);
+    }
+
+    SECTION("a first installation creates the target folder") {
+        fs::remove_all(target);
+        REQUIRE(install_all_or_nothing(items, error));
+        REQUIRE(read_text(target / "Vendor" / "machine" / "a.json") == "new a");
+        REQUIRE(count_entries() == 2);
+    }
+
+    SECTION("a missing source changes nothing") {
+        fs::remove_all(source / "Vendor");
+        REQUIRE_FALSE(install_all_or_nothing(items, error));
+        REQUIRE_FALSE(error.empty());
+        require_old_files();
+        REQUIRE(count_entries() == 2);
+    }
+
+#ifndef _WIN32
+    SECTION("a file that fails in the middle of copying a folder changes nothing") {
+        fs::create_symlink(source / "does-not-exist", source / "Vendor" / "machine" / "broken.json");
+        REQUIRE_FALSE(install_all_or_nothing(items, error));
+        REQUIRE_FALSE(error.empty());
+        require_old_files();
+        REQUIRE(count_entries() == 2);
+    }
+#endif
+
+    SECTION("a truncated .json changes nothing") {
+        write_text(source / "Vendor.json", R"({"version": )");
+        REQUIRE_FALSE(install_all_or_nothing(items, error));
+        REQUIRE_FALSE(error.empty());
+        require_old_files();
+        REQUIRE(count_entries() == 2);
+    }
+
+    SECTION("a failure while swapping the files in restores the previous ones") {
+        // The second folder cannot be renamed over the first one, which is already in place by then.
+        items.push_back({ source / "Vendor", target / "Vendor", true, skip_png });
+        REQUIRE_FALSE(install_all_or_nothing(items, error));
+        REQUIRE_FALSE(error.empty());
+        require_old_files();
+        REQUIRE(count_entries() == 2);
+    }
+}

@@ -59,24 +59,6 @@ static const char *PRESET_SUBPATH = "profiles";
  static const char *OTA_PROFILES_PREFIX = "profiles_ota_";
 
 
-void copy_file_fix(const fs::path &source, const fs::path &target)
-{
-	BOOST_LOG_TRIVIAL(debug) << format("PresetUpdater: Copying %1% -> %2%", source, target);
-	std::string error_message;
-	//CopyFileResult cfr = Slic3r::GUI::copy_file_gui(source.string(), target.string(), error_message, false);
-	CopyFileResult cfr = copy_file(source.string(), target.string(), error_message, false);
-	if (cfr != CopyFileResult::SUCCESS) {
-		BOOST_LOG_TRIVIAL(error) << "Copying failed(" << cfr << "): " << error_message;
-		throw Slic3r::CriticalException(GUI::format(
-				_L("Copying of file %1% to %2% failed: %3%"),
-				source, target, error_message));
-	}
-	// Permissions should be copied from the source file by copy_file(). We are not sure about the source
-	// permissions, let's rewrite them with 644.
-	static constexpr const auto perms = fs::owner_read | fs::owner_write | fs::group_read | fs::others_read;
-	fs::permissions(target, perms);
-}
-
 struct Update
 {
 	fs::path source;
@@ -93,6 +75,8 @@ struct Update
 	bool forced_update;
 	//BBS: add directory support
 	bool is_directory {false};
+	// Installed along with the others, but not listed in the update dialog.
+	bool hidden {false};
 
 	Update() {}
 	//BBS: add directory support
@@ -120,16 +104,7 @@ struct Update
 		, is_directory(is_dir)
 	{}
 
-	//BBS: add directory support
-	void install() const
-	{
-	    if (is_directory) {
-            copy_directory_recursively(source, target, file_filter);
-        }
-        else {
-            copy_file_fix(source, target);
-        }
-	}
+	InstallItem install_item() const { return { source, target, is_directory, file_filter }; }
 
 	friend std::ostream& operator<<(std::ostream& os, const Update &self)
 	{
@@ -250,11 +225,12 @@ struct PresetUpdater::priv
     bool get_cached_plugins_version(std::string &cached_version, bool& force);
 
 	//BBS: refine preset update logic
-	bool install_bundles_rsrc(const std::vector<std::string>& bundles, bool snapshot) const;
+	bool install_bundles_rsrc(const std::vector<std::string>& bundles, bool snapshot, std::string *error_message = nullptr) const;
 	void check_installed_vendor_profiles() const;
     Updates get_printer_config_updates(bool update = false) const;
 	Updates get_config_updates(const Semver& old_slic3r_version) const;
-	bool perform_updates(Updates &&updates, bool snapshot = true) const;
+	// Installs all the updates or none of them. On failure, the installed files are left as they were.
+	bool perform_updates(Updates &&updates, bool snapshot = true, std::string *error_message = nullptr) const;
 	void set_waiting_updates(Updates u);
 };
 
@@ -1402,13 +1378,15 @@ void PresetUpdater::priv::sync_printer_config(std::string http_url)
     }
 }
 
-bool PresetUpdater::priv::install_bundles_rsrc(const std::vector<std::string>& bundles, bool snapshot) const
+bool PresetUpdater::priv::install_bundles_rsrc(const std::vector<std::string>& bundles, bool snapshot, std::string *error_message) const
 {
-	Updates updates;
+	bool success = true;
 
 	BOOST_LOG_TRIVIAL(info) << format("Installing %1% bundles from resources ...", bundles.size());
 
 	for (const auto &bundle : bundles) {
+		// Install each vendor on its own, so that a failure does not hold back the others.
+		Updates updates;
 		auto path_in_rsrc = (this->rsrc_path / bundle).replace_extension(".json");
 		auto path_in_vendors = (this->vendor_path / bundle).replace_extension(".json");
 		updates.updates.emplace_back(std::move(path_in_rsrc), std::move(path_in_vendors), Version(), bundle, "", "");
@@ -1416,18 +1394,21 @@ bool PresetUpdater::priv::install_bundles_rsrc(const std::vector<std::string>& b
         //BBS: add directory support
         auto print_in_rsrc = this->rsrc_path / bundle;
 		auto print_in_vendors = this->vendor_path / bundle;
-        fs::path print_folder(print_in_vendors);
-        if (fs::exists(print_folder))
-            fs::remove_all(print_folder);
-        fs::create_directories(print_folder);
 		updates.updates.emplace_back(std::move(print_in_rsrc), std::move(print_in_vendors), Version(), bundle, "", "",[](const std::string name){
         // return false if name is end with .stl, case insensitive
         return boost::iends_with(name, ".stl") || boost::iends_with(name, ".png") || boost::iends_with(name, ".svg") ||
                boost::iends_with(name, ".jpeg") || boost::iends_with(name, ".jpg") || boost::iends_with(name, ".3mf");
         }, false, true);
+
+		std::string bundle_error;
+		if (! perform_updates(std::move(updates), snapshot, &bundle_error)) {
+			success = false;
+			if (error_message)
+				*error_message += (error_message->empty() ? "" : "\n") + bundle_error;
+		}
 	}
 
-	return perform_updates(std::move(updates), snapshot);
+	return success;
 }
 
 
@@ -1641,6 +1622,11 @@ Updates PresetUpdater::priv::get_config_updates(const Semver& old_slic3r_version
             updates.updates.emplace_back(std::move(path.string()), std::move(path_in_vendor.string()), std::move(version), vendor_name,
                                          description, "", ota_profile_info.force, false);
             description_added = true;
+        } else {
+            // The folder must not be installed without the .json that lists its files. The description is shown only once.
+            updates.updates.emplace_back(std::move(path.string()), std::move(path_in_vendor.string()), std::move(version), vendor_name,
+                                         "", "", ota_profile_info.force, false);
+            updates.updates.back().hidden = true;
         }
         updates.updates.emplace_back(latest_version_folder / vendor_name, vendor_path / vendor_name, Version(), vendor_name, "", "",
                                      ota_profile_info.force, true);
@@ -1650,7 +1636,7 @@ Updates PresetUpdater::priv::get_config_updates(const Semver& old_slic3r_version
 }
 
 //BBS: switch to new BBL.json configs
-bool PresetUpdater::priv::perform_updates(Updates &&updates, bool snapshot) const
+bool PresetUpdater::priv::perform_updates(Updates &&updates, bool snapshot, std::string *error_message) const
 {
     //std::string vendor_path;
     //std::string vendor_name;
@@ -1677,14 +1663,23 @@ bool PresetUpdater::priv::perform_updates(Updates &&updates, bool snapshot) cons
 
         BOOST_LOG_TRIVIAL(info) << format("[ElegooSlicer Updater]:Performing %1% updates", updates.updates.size());
 
+        std::vector<InstallItem> items;
         for (const auto &update : updates.updates) {
             BOOST_LOG_TRIVIAL(info) << '\t' << update;
 
-            update.install();
+            items.push_back(update.install_item());
             //if (!update.is_directory) {
             //    vendor_path = update.source.parent_path().string();
             //    vendor_name = update.vendor;
             //}
+        }
+
+        std::string install_error;
+        if (! install_all_or_nothing(items, install_error)) {
+            BOOST_LOG_TRIVIAL(error) << "[ElegooSlicer Updater]:Updates were not installed: " << install_error;
+            if (error_message)
+                *error_message = install_error;
+            return false;
         }
 
         //if (!vendor_path.empty()) {
@@ -1783,6 +1778,11 @@ void PresetUpdater::slic3r_update_notify()
 		return;
 }
 
+static void show_install_error(const std::string &error_message)
+{
+	GUI::show_error(nullptr, GUI::format_wxstr(_L("The configuration package could not be installed. The previous presets stay in use.\n\n%1%"), error_message));
+}
+
 static bool reload_configs_update_gui()
 {
 	wxString header = _L("Need to check the unsaved changes before configuration updates.");
@@ -1821,14 +1821,18 @@ PresetUpdater::UpdateResult PresetUpdater::config_update(const Semver& old_slic3
             BOOST_LOG_TRIVIAL(info) << format("[ElegooSlicer Updater]:Force updating will start, size %1% ", updates.updates.size());
             std::vector<std::string> bundles;
             for (const auto& update : updates.updates) {
-                if (update.is_directory)
+                if (update.is_directory || update.hidden)
                     continue;
                 bundles.push_back(update.vendor);
             }
-            bool ret = p->perform_updates(std::move(updates));
+            std::string install_error;
+            bool ret = p->perform_updates(std::move(updates), true, &install_error);
             if (!ret) {
                 BOOST_LOG_TRIVIAL(warning) << format("[ElegooSlicer Updater]:perform_updates failed");
-                return R_INCOMPAT_EXIT;
+                // The previous presets are still in place. Do not return R_INCOMPAT_EXIT: it closes the application,
+                // which would then happen on each start for as long as the update cannot be installed.
+                show_install_error(install_error);
+                return R_UPDATE_REJECT;
             }
 
             ret = reload_configs_update_gui();
@@ -1858,7 +1862,7 @@ PresetUpdater::UpdateResult PresetUpdater::config_update(const Semver& old_slic3
 
             std::vector<GUI::MsgUpdateConfig::Update> updates_msg;
             for (const auto& update : updates.updates) {
-                if (update.is_directory)
+                if (update.is_directory || update.hidden)
                     continue;
                 std::string changelog = update.change_log;
                 updates_msg.emplace_back(update.vendor, update.version.config_version, update.descriptions, std::move(changelog));
@@ -1869,8 +1873,12 @@ PresetUpdater::UpdateResult PresetUpdater::config_update(const Semver& old_slic3
             const auto res = dlg.ShowModal();
             if (res == wxID_OK) {
                 BOOST_LOG_TRIVIAL(debug) << "[ElegooSlicer Updater]:selected yes to update";
-                if (! p->perform_updates(std::move(updates)) ||
-                    ! reload_configs_update_gui())
+                std::string install_error;
+                if (! p->perform_updates(std::move(updates), true, &install_error)) {
+                    show_install_error(install_error);
+                    return R_ALL_CANCELED;
+                }
+                if (! reload_configs_update_gui())
                     return R_ALL_CANCELED;
                 return R_UPDATE_INSTALLED;
             }
@@ -1893,7 +1901,11 @@ PresetUpdater::UpdateResult PresetUpdater::config_update(const Semver& old_slic3
 //BBS: add json related logic
 bool PresetUpdater::install_bundles_rsrc(std::vector<std::string> bundles, bool snapshot) const
 {
-	return p->install_bundles_rsrc(bundles, snapshot);
+	std::string install_error;
+	if (p->install_bundles_rsrc(bundles, snapshot, &install_error))
+		return true;
+	show_install_error(install_error);
+	return false;
 }
 
 void PresetUpdater::on_update_notification_confirm()
@@ -1905,7 +1917,7 @@ void PresetUpdater::on_update_notification_confirm()
 	std::vector<GUI::MsgUpdateConfig::Update> updates_msg;
 	for (const auto& update : p->waiting_updates.updates) {
 		//BBS: skip directory
-		if (update.is_directory)
+		if (update.is_directory || update.hidden)
 			continue;
 		std::string changelog = update.change_log;
 		updates_msg.emplace_back(update.vendor, update.version.config_version, update.descriptions, std::move(changelog));
@@ -1916,10 +1928,11 @@ void PresetUpdater::on_update_notification_confirm()
 	const auto res = dlg.ShowModal();
 	if (res == wxID_OK) {
 		BOOST_LOG_TRIVIAL(debug) << "User agreed to perform the update";
-		if (p->perform_updates(std::move(p->waiting_updates)) &&
-			reload_configs_update_gui()) {
+		std::string install_error;
+		if (! p->perform_updates(std::move(p->waiting_updates), true, &install_error))
+			show_install_error(install_error);
+		else if (reload_configs_update_gui())
 			p->has_waiting_updates = false;
-		}
 	}
 	else {
 		BOOST_LOG_TRIVIAL(info) << "User refused the update";
@@ -1943,8 +1956,11 @@ void PresetUpdater::do_printer_config_update()
     const auto res = dlg.ShowModal();
     if (res == wxID_OK) {
         BOOST_LOG_TRIVIAL(debug) << "User agreed to perform the update";
-        if (p->perform_updates(std::move(p->waiting_printer_updates)))
+        std::string install_error;
+        if (p->perform_updates(std::move(p->waiting_printer_updates), true, &install_error))
             p->has_waiting_printer_updates = false;
+        else
+            show_install_error(install_error);
     } else {
         BOOST_LOG_TRIVIAL(info) << "User refused the update";
     }

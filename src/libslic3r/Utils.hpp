@@ -715,6 +715,22 @@ void copy_directory_recursively(const boost::filesystem::path& source,
                                 std::function<bool(const std::string)> filter = nullptr,
                                 bool merge_mode                               = false);
 
+// One file or folder handled by install_all_or_nothing().
+struct InstallItem
+{
+    boost::filesystem::path                source;
+    boost::filesystem::path                target;
+    bool                                   is_directory { false };
+    // Only used for folders: returns true for the names of files that shall not be copied.
+    std::function<bool(const std::string)> skip_file { nullptr };
+};
+
+// Replaces all the targets, or leaves all of them as they were.
+// Everything is first copied next to its target, and only swapped in by renaming once all copies succeeded,
+// so that a locked file or a full disk cannot leave a half-written installation behind.
+// Returns false and fills in error_message on failure. Does not throw.
+bool install_all_or_nothing(const std::vector<InstallItem>& items, std::string& error_message);
+
 // Install vendor bundles from resources directory to data directory
 // bundle_names: vector of vendor bundle names (without .json extension)
 // resource_subdir: subdirectory under resources_dir() (default: "profiles")

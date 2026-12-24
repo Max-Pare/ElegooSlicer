@@ -10352,6 +10352,13 @@ msgstr ""
 msgid "Exit %s"
 msgstr ""
 
+msgid ""
+"The configuration package could not be installed. The previous presets stay "
+"in use.\n"
+"\n"
+"%1%"
+msgstr ""
+
 msgid "Configuration updates"
 msgstr ""
 
